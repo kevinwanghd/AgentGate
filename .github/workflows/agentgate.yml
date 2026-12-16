@@ -36,8 +36,19 @@ permissions:
   actions: read
 
 jobs:
-  risk-scan:
+  static-checks:
+    # 六个「秒级」检查合并成一个 job。
+    # Actions 按 job 计费并向上取整到分钟：6 个只跑 3~15 秒的 job 每次各记 1 分钟，
+    # 一次 push 白付约 5 分钟。实测 85 次 run 里这六个 job 合计 510 分钟，
+    # 而它们的实际工作时间不到 15 分钟。合并后仍是逐项结果，判定口径不变。
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      risk_scan: ${{ steps.collect.outputs.risk_scan }}
+      secret_scan: ${{ steps.collect.outputs.secret_scan }}
+      mr_validate: ${{ steps.collect.outputs.mr_validate }}
+      test_check: ${{ steps.collect.outputs.test_check }}
+      go_test: ${{ steps.collect.outputs.go_test }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,6 +63,8 @@ jobs:
       - name: Verify preinstalled Python dependencies
         run: python3 -c "import yaml; print('pyyaml ok')"
       - name: Scan risk annotations
+        id: risk_scan
+        continue-on-error: true
         run: |
           BASE_REF="${{ github.event.pull_request.base.ref }}"
           if [ -z "$BASE_REF" ]; then echo "::error::pull_request.base.ref is required"; exit 1; fi
@@ -59,43 +72,17 @@ jobs:
           python3 .agentgate/scripts/scan_risks.py \
             --diff-base "origin/$BASE_REF" \
             --config "${{ inputs.config-path }}"
-
-  secret-scan:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Checkout AgentGate
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.agentgate-repository }}
-          ref: ${{ inputs.agentgate-ref }}
-          path: .agentgate
-      - name: Scan introduced secrets (standard library)
+      - name: Scan introduced secrets
+        id: secret_scan
+        continue-on-error: true
         run: |
           BASE_REF="${{ github.event.pull_request.base.ref }}"
           if [ -z "$BASE_REF" ]; then echo "::error::pull_request.base.ref is required"; exit 1; fi
           git fetch -q origin "$BASE_REF"
           python3 .agentgate/scripts/scan_secrets.py --diff-base "origin/${BASE_REF}"
-
-  mr-validate:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Checkout AgentGate
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.agentgate-repository }}
-          ref: ${{ inputs.agentgate-ref }}
-          path: .agentgate
-      - name: Verify preinstalled Python dependencies
-        run: python3 -c "import yaml; print('pyyaml ok')"
       - name: Validate PR description
+        id: mr_validate
+        continue-on-error: true
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
@@ -106,23 +93,9 @@ jobs:
             | python3 .agentgate/scripts/validate_mr.py \
                 --diff-base "origin/$BASE_REF" \
                 --config "${{ inputs.config-path }}"
-
-  test-check:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Checkout AgentGate
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.agentgate-repository }}
-          ref: ${{ inputs.agentgate-ref }}
-          path: .agentgate
-      - name: Verify preinstalled Python dependencies
-        run: python3 -c "import yaml; print('pyyaml ok')"
       - name: Check test evidence
+        id: test_check
+        continue-on-error: true
         run: |
           BASE_REF="${{ github.event.pull_request.base.ref }}"
           if [ -z "$BASE_REF" ]; then echo "::error::pull_request.base.ref is required"; exit 1; fi
@@ -130,35 +103,21 @@ jobs:
           python3 .agentgate/scripts/check_tested.py \
             --diff-base "origin/$BASE_REF" \
             --config "${{ inputs.config-path }}"
-
-  go-test:
-    if: ${{ !inputs.skip-go-test }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Checkout AgentGate
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.agentgate-repository }}
-          ref: ${{ inputs.agentgate-ref }}
-          path: .agentgate
       - name: Detect Go module
         id: gomod
         run: |
           if [ -f go.mod ]; then echo "present=true" >> "$GITHUB_OUTPUT";
           else echo "present=false" >> "$GITHUB_OUTPUT"; fi
-      # 无 go.mod 的仓库不下载 Go 工具链 (节省 30~60s)
+      # 无 go.mod 的仓库不下载 Go 工具链
       - name: Set up Go
         if: steps.gomod.outputs.present == 'true'
         uses: actions/setup-go@v5
         with:
           go-version: "1.22"
-      - name: Verify preinstalled Python dependencies
-        run: python3 -c "import yaml; print('pyyaml ok')"
       - name: Run affected Go tests
+        id: go_test
+        if: ${{ !inputs.skip-go-test && steps.gomod.outputs.present == 'true' }}
+        continue-on-error: true
         env:
           GOVERNANCE_GO_TEST_TIMEOUT: ${{ vars.GOVERNANCE_GO_TEST_TIMEOUT }}
         run: |
@@ -172,12 +131,29 @@ jobs:
           python3 .agentgate/scripts/run_affected_tests.py \
             --diff-base "origin/$BASE_REF" \
             --timeout "${GOVERNANCE_GO_TEST_TIMEOUT:-120}"
-
+      # continue-on-error 的 step 失败不会中断后续 step，但又不能依赖 job 级 result；
+      # 这里把每一步的 outcome 归一后再以 job output 输出给 gate-decision。
+      - name: Collect gate outcomes
+        id: collect
+        run: |
+          emit() {
+            case "$2" in
+              success) echo "$1=success" >> "$GITHUB_OUTPUT" ;;
+              skipped) echo "$1=skipped" >> "$GITHUB_OUTPUT" ;;
+              *) echo "$1=failure" >> "$GITHUB_OUTPUT" ;;
+            esac
+          }
+          emit risk_scan "${{ steps.risk_scan.outcome }}"
+          emit secret_scan "${{ steps.secret_scan.outcome }}"
+          emit mr_validate "${{ steps.mr_validate.outcome }}"
+          emit test_check "${{ steps.test_check.outcome }}"
+          emit go_test "${{ steps.go_test.outcome }}"
   ai-review:
     # 草稿尚未送审：不花 AI 审查的钱；转正式后由 synchronize/ready_for_review 重新触发整轮。
     # review 提交（approve）后重跑，让 critical 审批能推动 gate 重新判定。
     if: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       review: ${{ steps.review.outputs.review }}
     steps:
@@ -256,15 +232,12 @@ jobs:
 
   gate-decision:
     needs:
-      - risk-scan
-      - secret-scan
-      - mr-validate
-      - test-check
-      - go-test
+      - static-checks
       - ai-review
     # 草稿不判定：审查与 CI 等待都跳过，判 FAIL 只会误导；转正式后重跑整轮。
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     outputs:
       merge-action: ${{ steps.gate.outputs.merge_action }}
       result: ${{ steps.gate.outputs.result }}
@@ -299,11 +272,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CONFIG_PATH: ${{ inputs.config-path }}
-          RISK_SCAN: ${{ needs.risk-scan.result }}
-          SECRET_SCAN: ${{ needs.secret-scan.result }}
-          MR_VALIDATE: ${{ needs.mr-validate.result }}
-          TEST_CHECK: ${{ needs.test-check.result }}
-          GO_TEST: ${{ needs.go-test.result }}
+          RISK_SCAN: ${{ needs.static-checks.outputs.risk_scan }}
+          SECRET_SCAN: ${{ needs.static-checks.outputs.secret_scan }}
+          MR_VALIDATE: ${{ needs.static-checks.outputs.mr_validate }}
+          TEST_CHECK: ${{ needs.static-checks.outputs.test_check }}
+          GO_TEST: ${{ needs.static-checks.outputs.go_test }}
           REVIEW: ${{ github.event.pull_request.draft && 'skip' || needs.ai-review.outputs.review || 'fail' }}
         run: |
           # 草稿还没送审：不占用 CI 等待时间；转正式后整轮重跑。
@@ -437,11 +410,11 @@ jobs:
             *) echo "::error::AgentGate gate result: $GATE_RESULT"; exit 1 ;;
           esac
         env:
-          RISK_SCAN: ${{ needs.risk-scan.result == 'success' && 'pass' || needs.risk-scan.result == 'skipped' && 'skip' || 'fail' }}
-          SECRET_SCAN: ${{ needs.secret-scan.result == 'success' && 'pass' || needs.secret-scan.result == 'skipped' && 'skip' || 'fail' }}
-          MR_VALIDATE: ${{ needs.mr-validate.result == 'success' && 'pass' || needs.mr-validate.result == 'skipped' && 'skip' || 'fail' }}
-          TEST_CHECK: ${{ needs.test-check.result == 'success' && 'pass' || needs.test-check.result == 'skipped' && 'skip' || 'fail' }}
-          GO_TEST: ${{ needs.go-test.result == 'success' && 'pass' || needs.go-test.result == 'skipped' && 'skip' || 'fail' }}
+          RISK_SCAN: ${{ needs.static-checks.outputs.risk_scan == 'success' && 'pass' || needs.static-checks.outputs.risk_scan == 'skipped' && 'skip' || 'fail' }}
+          SECRET_SCAN: ${{ needs.static-checks.outputs.secret_scan == 'success' && 'pass' || needs.static-checks.outputs.secret_scan == 'skipped' && 'skip' || 'fail' }}
+          MR_VALIDATE: ${{ needs.static-checks.outputs.mr_validate == 'success' && 'pass' || needs.static-checks.outputs.mr_validate == 'skipped' && 'skip' || 'fail' }}
+          TEST_CHECK: ${{ needs.static-checks.outputs.test_check == 'success' && 'pass' || needs.static-checks.outputs.test_check == 'skipped' && 'skip' || 'fail' }}
+          GO_TEST: ${{ needs.static-checks.outputs.go_test == 'success' && 'pass' || needs.static-checks.outputs.go_test == 'skipped' && 'skip' || 'fail' }}
           CI_CHECK: ${{ steps.ci.outputs.ci }}
           REVIEW: ${{ github.event.pull_request.draft && 'skip' || needs.ai-review.outputs.review || 'fail' }}
           APPROVALS: ${{ steps.approvals.outputs.approvals || 0 }}
@@ -459,6 +432,7 @@ jobs:
     # if 只判静态条件, GateResult 判定移入 step 内做。
     if: ${{ always() && !inputs.skip-auto-merge && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # 工作流级 permissions 是 contents: read（其余任务最小权限），本 job 无覆盖时会继承 read，
     # enablePullRequestAutoMerge 必报 "Resource not accessible by integration"。
     # 此处按 job 单独放开；caller 侧同样需要 workflow/job 级 contents: write 作为上限。
@@ -501,6 +475,7 @@ jobs:
   # =============================================================================
   pending-lessons-validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -530,3 +505,4 @@ jobs:
         run: |
           # Always show metrics for observability
           python3 .agentgate/scripts/governance_metrics.py --root . 2>/dev/null || true
+
